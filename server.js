@@ -36,7 +36,7 @@ function newUser(username, password, name) {
   return {
     id: crypto.randomUUID(), username, name: name || username,
     salt, passHash: hashPassword(password, salt),
-    photo: null, cartoon: null, cartoonStatus: 'none', // none|pending|ready|fallback
+    photo: null, cartoon: null, cartoonStatus: 'none', cartoonError: null, // none|pending|ready|fallback|error
     createdAt: Date.now(),
   };
 }
@@ -46,7 +46,7 @@ function checkPassword(user, password) {
   return h.length === stored.length && crypto.timingSafeEqual(h, stored);
 }
 function publicUser(u) {
-  return { id: u.id, username: u.username, name: u.name, photo: u.photo, cartoon: u.cartoon, cartoonStatus: u.cartoonStatus };
+  return { id: u.id, username: u.username, name: u.name, photo: u.photo, cartoon: u.cartoon, cartoonStatus: u.cartoonStatus, cartoonError: u.cartoonError || null };
 }
 function authUser(req) {
   const m = /^Bearer\s+(.+)$/.exec(req.headers.authorization || '');
@@ -78,13 +78,15 @@ const MIME = { '.html': 'text/html; charset=utf-8', '.jpg': 'image/jpeg', '.jpeg
 // ---------- Gemini cartoon (opsional) ----------
 async function generateCartoon(user) {
   const key = process.env.GEMINI_API_KEY;
-  if (!key || !user.photo) {
-    // Fallback jujur: foto asli dipakai, label belum kartun.
+  if (!key) {
+    // Fallback karena key kosong (bukan error API): foto asli dipakai.
     user.cartoon = user.photo;
     user.cartoonStatus = 'fallback';
+    user.cartoonError = 'GEMINI_API_KEY belum diset di server';
     save();
     return user.cartoonStatus;
   }
+  if (!user.photo) throw new Error('Upload foto dulu');
   const file = path.join(UPLOAD_DIR, path.basename(user.photo));
   const b64 = fs.readFileSync(file).toString('base64');
   const mime = user.photo.endsWith('.png') ? 'image/png' : 'image/jpeg';
@@ -100,16 +102,25 @@ async function generateCartoon(user) {
       ] }],
     }),
   });
-  if (!resp.ok) throw new Error('Gemini API ' + resp.status);
+  if (!resp.ok) {
+    const bodyText = (await resp.text()).split(key).join('[key]').slice(0, 500);
+    console.error('Gemini API error', resp.status, bodyText);
+    throw new Error('Gemini API ' + resp.status + ': ' + bodyText.slice(0, 300));
+  }
   const data = await resp.json();
   const parts = (((data.candidates || [])[0] || {}).content || {}).parts || [];
   const img = parts.find(p => p.inlineData && p.inlineData.data);
-  if (!img) throw new Error('Gemini tidak mengembalikan gambar');
+  if (!img) {
+    const snippet = JSON.stringify(data).split(key).join('[key]').slice(0, 500);
+    console.error('Gemini tidak mengembalikan gambar', snippet);
+    throw new Error('Gemini tidak mengembalikan gambar: ' + snippet.slice(0, 300));
+  }
   const ext = (img.inlineData.mimeType || 'image/png').includes('jpeg') ? '.jpg' : '.png';
   const name = 'cartoon-' + user.id + '-' + Date.now() + ext;
   fs.writeFileSync(path.join(UPLOAD_DIR, name), Buffer.from(img.inlineData.data, 'base64'));
   user.cartoon = '/uploads/' + name;
   user.cartoonStatus = 'ready';
+  user.cartoonError = null;
   save();
   return user.cartoonStatus;
 }
@@ -130,7 +141,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'public, max-age=86400' });
       return res.end(fs.readFileSync(file));
     }
-    if (p === '/api/health') return sendJson(res, 200, { ok: true, gemini: !!process.env.GEMINI_API_KEY });
+    if (req.method === 'GET' && p === '/api/health') { const k = process.env.GEMINI_API_KEY || ''; return sendJson(res, 200, { ok: true, geminiKeyPresent: !!k, geminiKeyLength: k.length }); }
 
     if (req.method === 'POST' && p === '/api/register') {
       const { username, password, name } = await readJson(req);
@@ -174,7 +185,7 @@ const server = http.createServer(async (req, res) => {
       const name = 'photo-' + user.id + '-' + Date.now() + ext;
       fs.writeFileSync(path.join(UPLOAD_DIR, name), Buffer.from(m[2], 'base64'));
       user.photo = '/uploads/' + name;
-      user.cartoonStatus = 'pending';
+      user.cartoonStatus = 'pending'; user.cartoonError = null;
       save();
       return sendJson(res, 200, { user: publicUser(user) });
     }
@@ -182,10 +193,11 @@ const server = http.createServer(async (req, res) => {
       if (!user.photo) return sendJson(res, 400, { error: 'Upload foto dulu' });
       try {
         const status = await generateCartoon(user);
-        return sendJson(res, 200, { user: publicUser(user), cartoonStatus: status });
+        return sendJson(res, 200, { user: publicUser(user), cartoonStatus: status, note: status === 'fallback' ? user.cartoonError : null });
       } catch (e) {
-        user.cartoon = user.photo; user.cartoonStatus = 'fallback'; save();
-        return sendJson(res, 200, { user: publicUser(user), cartoonStatus: 'fallback', note: 'Kartun gagal dibuat, foto asli dipakai: ' + e.message });
+        console.error('generateCartoon gagal:', e.message);
+        user.cartoon = user.photo; user.cartoonStatus = 'error'; user.cartoonError = e.message; save();
+        return sendJson(res, 200, { user: publicUser(user), cartoonStatus: 'error', note: 'Kartun gagal dibuat, foto asli dipakai: ' + e.message, error: e.message });
       }
     }
 
