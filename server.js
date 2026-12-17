@@ -1,6 +1,6 @@
 // Think To Do Public — server online tanpa dependency eksternal.
 // Hanya Node.js built-in: http, crypto, fs, path, url.
-// Jalankan: node server.js   (env: PORT, GEMINI_API_KEY opsional, DATA_DIR opsional)
+// Jalankan: node server.js   (env: PORT, POLLINATIONS_API_KEY utama, GEMINI_API_KEY fallback, DATA_DIR opsional)
 'use strict';
 const http = require('http');
 const crypto = require('crypto');
@@ -75,18 +75,56 @@ async function readJson(req, limit) {
 }
 const MIME = { '.html': 'text/html; charset=utf-8', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.css': 'text/css', '.js': 'text/javascript' };
 
-// ---------- Gemini cartoon (opsional) ----------
-async function generateCartoon(user) {
-  const key = process.env.GEMINI_API_KEY;
-  if (!key) {
-    // Fallback karena key kosong (bukan error API): foto asli dipakai.
-    user.cartoon = user.photo;
-    user.cartoonStatus = 'fallback';
-    user.cartoonError = 'GEMINI_API_KEY belum diset di server';
-    save();
-    return user.cartoonStatus;
+// ---------- cartoon: Pollinations utama, Gemini fallback ----------
+const CARTOON_PROMPT = 'Turn the person in this photo into a cute 3D Pixar-style cartoon character portrait, friendly smile, wearing a green hoodie, clean plain background, head and shoulders, no text. Keep the person recognizable.';
+
+function saveCartoon(user, buf, ext) {
+  const name = 'cartoon-' + user.id + '-' + Date.now() + ext;
+  fs.writeFileSync(path.join(UPLOAD_DIR, name), buf);
+  user.cartoon = '/uploads/' + name;
+  user.cartoonStatus = 'ready';
+  user.cartoonError = null;
+  save();
+  return user.cartoonStatus;
+}
+
+async function cartoonPollinations(user) {
+  const key = process.env.POLLINATIONS_API_KEY;
+  const file = path.join(UPLOAD_DIR, path.basename(user.photo));
+  const mime = user.photo.endsWith('.png') ? 'image/png' : user.photo.endsWith('.webp') ? 'image/webp' : 'image/jpeg';
+  const model = process.env.POLLINATIONS_IMAGE_MODEL || 'black-forest-labs/flux.2-klein-4b';
+  const form = new FormData();
+  form.append('image', new Blob([fs.readFileSync(file)], { type: mime }), path.basename(file));
+  form.append('prompt', CARTOON_PROMPT);
+  form.append('model', model);
+  form.append('size', '1024x1024');
+  form.append('response_format', 'b64_json');
+  const resp = await fetch('https://gen.pollinations.ai/v1/images/edits', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + key },
+    body: form,
+  });
+  if (!resp.ok) {
+    const bodyText = (await resp.text()).split(key).join('[key]').slice(0, 500);
+    console.error('Pollinations API error', resp.status, bodyText);
+    throw new Error('Pollinations API ' + resp.status + ': ' + bodyText.slice(0, 300));
   }
-  if (!user.photo) throw new Error('Upload foto dulu');
+  const data = await resp.json();
+  const item = (data.data || [])[0] || {};
+  if (item.b64_json) return saveCartoon(user, Buffer.from(item.b64_json, 'base64'), '.png');
+  if (item.url) {
+    const imgResp = await fetch(item.url);
+    if (!imgResp.ok) throw new Error('Pollinations: gagal unduh hasil ' + imgResp.status);
+    const ext = (imgResp.headers.get('content-type') || '').includes('jpeg') ? '.jpg' : '.png';
+    return saveCartoon(user, Buffer.from(await imgResp.arrayBuffer()), ext);
+  }
+  const snippet = JSON.stringify(data).split(key).join('[key]').slice(0, 500);
+  console.error('Pollinations tidak mengembalikan gambar', snippet);
+  throw new Error('Pollinations tidak mengembalikan gambar: ' + snippet.slice(0, 300));
+}
+
+async function cartoonGemini(user) {
+  const key = process.env.GEMINI_API_KEY;
   const file = path.join(UPLOAD_DIR, path.basename(user.photo));
   const b64 = fs.readFileSync(file).toString('base64');
   const mime = user.photo.endsWith('.png') ? 'image/png' : 'image/jpeg';
@@ -97,7 +135,7 @@ async function generateCartoon(user) {
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
     body: JSON.stringify({
       contents: [{ parts: [
-        { text: 'Turn the person in this photo into a cute 3D Pixar-style cartoon character portrait, friendly smile, wearing a green hoodie, clean plain background, head and shoulders, no text.' },
+        { text: CARTOON_PROMPT },
         { inlineData: { mimeType: mime, data: b64 } },
       ] }],
     }),
@@ -116,13 +154,27 @@ async function generateCartoon(user) {
     throw new Error('Gemini tidak mengembalikan gambar: ' + snippet.slice(0, 300));
   }
   const ext = (img.inlineData.mimeType || 'image/png').includes('jpeg') ? '.jpg' : '.png';
-  const name = 'cartoon-' + user.id + '-' + Date.now() + ext;
-  fs.writeFileSync(path.join(UPLOAD_DIR, name), Buffer.from(img.inlineData.data, 'base64'));
-  user.cartoon = '/uploads/' + name;
-  user.cartoonStatus = 'ready';
-  user.cartoonError = null;
-  save();
-  return user.cartoonStatus;
+  return saveCartoon(user, Buffer.from(img.inlineData.data, 'base64'), ext);
+}
+
+async function generateCartoon(user) {
+  if (!user.photo) throw new Error('Upload foto dulu');
+  const providers = [];
+  if (process.env.POLLINATIONS_API_KEY) providers.push(['Pollinations', cartoonPollinations]);
+  if (process.env.GEMINI_API_KEY) providers.push(['Gemini', cartoonGemini]);
+  if (!providers.length) {
+    user.cartoon = user.photo;
+    user.cartoonStatus = 'fallback';
+    user.cartoonError = 'POLLINATIONS_API_KEY dan GEMINI_API_KEY belum diset di server';
+    save();
+    return user.cartoonStatus;
+  }
+  const errors = [];
+  for (const [name, fn] of providers) {
+    try { return await fn(user); }
+    catch (e) { console.error(name + ' gagal:', e.message); errors.push(e.message); }
+  }
+  throw new Error(errors.join(' | '));
 }
 
 // ---------- routes ----------
@@ -141,7 +193,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'public, max-age=86400' });
       return res.end(fs.readFileSync(file));
     }
-    if (req.method === 'GET' && p === '/api/health') { const k = process.env.GEMINI_API_KEY || ''; return sendJson(res, 200, { ok: true, geminiKeyPresent: !!k, geminiKeyLength: k.length }); }
+    if (req.method === 'GET' && p === '/api/health') { const g = process.env.GEMINI_API_KEY || ''; const pk = process.env.POLLINATIONS_API_KEY || ''; return sendJson(res, 200, { ok: true, pollinationsKeyPresent: !!pk, pollinationsKeyLength: pk.length, geminiKeyPresent: !!g, geminiKeyLength: g.length }); }
 
     if (req.method === 'POST' && p === '/api/register') {
       const { username, password, name } = await readJson(req);
@@ -244,4 +296,4 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, () => console.log('Think To Do Public jalan di port ' + PORT + ' | Gemini: ' + (process.env.GEMINI_API_KEY ? 'aktif' : 'tidak ada (fallback foto asli)')));
+server.listen(PORT, () => console.log('Think To Do Public jalan di port ' + PORT + ' | Pollinations: ' + (process.env.POLLINATIONS_API_KEY ? 'aktif' : 'tidak ada') + ' | Gemini: ' + (process.env.GEMINI_API_KEY ? 'aktif' : 'tidak ada')));
