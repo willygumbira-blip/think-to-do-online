@@ -1,1 +1,15 @@
-{"description":"Think To Do Public — todo online multi-user, upload foto jadi kartun di header","engines":{"node":">=18"},"main":"server.js","name":"think-to-do-public","scripts":{"start":"node server.js"},"version":"1.0.0"}
+{
+  "description": "Think To Do Public \u2014 todo online multi-user, upload foto jadi kartun di header",
+  "engines": {
+    "node": ">=18"
+  },
+  "main": "server.js",
+  "name": "think-to-do-public",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "version": "1.0.0",
+  "dependencies": {
+    "pg": "^8.13.1"
+  }
+}
