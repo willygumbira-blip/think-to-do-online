@@ -181,7 +181,7 @@ function renderHeader(){
   $('posterName').textContent=me.name;
   $('posterImg').src=me.cartoon||me.photo||'data:image/svg+xml;utf8,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><rect width="200" height="200" fill="#2a1656"/><text x="100" y="118" font-size="72" text-anchor="middle">🙂</text></svg>');
   const b=$('cartoonBadge');
-  b.textContent=me.cartoonStatus==='ready'?'Kartun AI aktif':me.cartoonStatus==='fallback'?'Foto asli (belum kartun — API belum aktif)':me.photo?'Foto terupload':'Upload foto di Profil';
+  b.textContent=me.cartoonStatus==='ready'?'Kartun AI aktif':me.cartoonStatus==='error'?'Kartun gagal: '+(me.cartoonError||'error API'):me.cartoonStatus==='fallback'?'Foto asli (API key belum diset di server)':me.photo?'Foto terupload':'Upload foto di Profil';
   const h=new Date().getHours();
   $('greetText').textContent=(h<5?'Good night':h<12?'Good morning':h<17?'Good afternoon':'Good evening')+', '+me.name;
   $('dateText').textContent=new Date().toLocaleDateString('id-ID',{weekday:'long',day:'numeric',month:'long',year:'numeric'});
@@ -282,7 +282,7 @@ $('pPhoto').onchange=()=>{
       $('photoStatus').textContent='Foto terupload. Membuat kartun…';
       const d=await api('/api/cartoon',{method:'POST',body:{}});
       me=d.user;renderHeader();
-      $('photoStatus').textContent=d.cartoonStatus==='ready'?'Kartun jadi! Lihat header.':'Foto asli dipakai (API kartun belum aktif di server).';
+      $('photoStatus').textContent=d.cartoonStatus==='ready'?'Kartun jadi! Lihat header.':(d.note||d.error||'Foto asli dipakai.');
     }catch(e){$('photoStatus').textContent='Gagal: '+e.message;}
   };
   img.src=URL.createObjectURL(file);
@@ -290,7 +290,7 @@ $('pPhoto').onchange=()=>{
 $('btnCartoon').onclick=async()=>{
   $('photoStatus').textContent='Membuat kartun…';
   try{const d=await api('/api/cartoon',{method:'POST',body:{}});me=d.user;renderHeader();
-    $('photoStatus').textContent=d.cartoonStatus==='ready'?'Kartun jadi!':'Masih foto asli — API kartun belum aktif.';}
+    $('photoStatus').textContent=d.cartoonStatus==='ready'?'Kartun jadi!':(d.note||d.error||'Masih foto asli.');}
   catch(e){$('photoStatus').textContent='Gagal: '+e.message;}
 };
 $('btnLogout').onclick=async()=>{await api('/api/logout',{method:'POST',body:{}}).catch(()=>{});
